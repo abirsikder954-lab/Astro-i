@@ -1,0 +1,41 @@
+
+name: Auto Extract ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '**.zip'
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup ZIP Tools
+        run: sudo apt-get install -y unzip
+
+      - name: Extract All ZIP Files
+        run: |
+          mkdir -p extracted
+
+          find . -maxdepth 1 -name "*.zip" -print0 | while IFS= read -r -d '' file
+          do
+            name=$(basename "$file" .zip)
+            mkdir -p "extracted/$name"
+            unzip -o "$file" -d "extracted/$name"
+          done
+
+      - name: Commit Extracted Files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add extracted/
+          git commit -m "Auto extract ZIP files" || echo "No changes"
+          git push
