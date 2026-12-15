@@ -1,0 +1,262 @@
+name: Build signed IPA
+
+# Signed IPA using your own Apple certificate + provisioning profile.
+# Requires these repository secrets:
+#   BUILD_CERTIFICATE_BASE64     base64 of your .p12   (base64 -i cert.p12 | pbcopy)
+#   P12_PASSWORD                 password of that .p12
+#   PROVISIONING_PROFILE_BASE64  base64 of your .mobileprovision
+#   KEYCHAIN_PASSWORD            any random string (only used for the temp keychain)
+# Optional repository variables:
+#   APPLE_TEAM_ID                your 10-char Team ID (or pass it as an input)
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration"
+        type: choice
+        options: ["Release", "Debug"]
+        default: "Release"
+      export_method:
+        description: "Export method"
+        type: choice
+        options: ["development", "ad-hoc", "app-store", "enterprise"]
+        default: "ad-hoc"
+      bundle_id:
+        description: "Bundle identifier (must match the provisioning profile)"
+        required: true
+        default: "com.astro.ios"
+      team_id:
+        description: "Apple Team ID (empty = use APPLE_TEAM_ID variable)"
+        required: false
+        default: ""
+      version:
+        description: "Marketing version override (empty = keep project value)"
+        required: false
+        default: ""
+      build_number:
+        description: "Build number override (empty = keep project value)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-signed-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT: AstroIOS.xcodeproj
+  TARGET: "AstroIOS"
+  APP_NAME: "AstroIOS"
+  SCHEME: "AstroIOS"
+  CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+
+jobs:
+  sign:
+    name: Archive and export signed IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          # Pin a toolchain that matches the project (LastUpgradeCheck 1600 = Xcode 16).
+          # Falls back to the runner default when that build is not installed.
+          for v in 16.4 16.3 16.2 16.1 16.0; do
+            if [[ -d "/Applications/Xcode_${v}.app" ]]; then
+              sudo xcode-select -s "/Applications/Xcode_${v}.app"
+              echo "using Xcode ${v}"
+              break
+            fi
+          done
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Check signing secrets
+        run: |
+          missing=0
+          for s in BUILD_CERTIFICATE_BASE64 P12_PASSWORD PROVISIONING_PROFILE_BASE64; do
+            if [[ -z "${!s:-}" ]]; then
+              echo "::error::missing repository secret: $s"
+              missing=1
+            fi
+          done
+          [[ "$missing" -eq 0 ]] || exit 1
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+
+      - name: Import certificate and profile
+        id: signing
+        run: |
+          set -euo pipefail
+          CERT="$RUNNER_TEMP/build_certificate.p12"
+          PROFILE="$RUNNER_TEMP/profile.mobileprovision"
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD:-$(uuidgen)}"
+
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT"
+          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$PROFILE"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
+          security cms -D -i "$PROFILE" > "$RUNNER_TEMP/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -m1 '"' | sed -E 's/.*"(.*)"/\1/')
+          echo "identity=$IDENTITY"
+          echo "profile_uuid=$PROFILE_UUID"
+          {
+            echo "identity=$IDENTITY"
+            echo "profile_uuid=$PROFILE_UUID"
+            echo "keychain=$KEYCHAIN"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+
+      - name: Apply version and bundle id override
+        run: |
+          set -euo pipefail
+          PLIST="AstroIOS/Info.plist"
+          BUNDLE_ID="${{ github.event.inputs.bundle_id }}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $BUNDLE_ID" "$PLIST"
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" "$PROJECT/project.pbxproj"
+
+          if [[ -n "${{ github.event.inputs.version }}" ]]; then
+            V="${{ github.event.inputs.version }}"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $V" "$PLIST"
+            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $V;/g" "$PROJECT/project.pbxproj"
+          fi
+          if [[ -n "${{ github.event.inputs.build_number }}" ]]; then
+            B="${{ github.event.inputs.build_number }}"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $B" "$PLIST"
+            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $B;/g" "$PROJECT/project.pbxproj"
+          fi
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST"
+
+      - name: Archive
+        run: |
+          set -o pipefail
+          TEAM_ID="${{ github.event.inputs.team_id }}"
+          [[ -n "$TEAM_ID" ]] || TEAM_ID="${{ vars.APPLE_TEAM_ID }}"
+          LOG="$RUNNER_TEMP/archive.log"
+          set +e
+          xcodebuild \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            -allowProvisioningUpdates \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="${{ steps.signing.outputs.identity }}" \
+            PROVISIONING_PROFILE_SPECIFIER="${{ steps.signing.outputs.profile_uuid }}" \
+            archive > "$LOG" 2>&1
+          status=$?
+          set -e
+          if [[ $status -ne 0 ]]; then
+            echo "::error::archive failed (exit $status)"
+            grep -nE "error:" "$LOG" | head -60 || true
+            tail -120 "$LOG"
+            exit $status
+          fi
+          tail -15 "$LOG"
+
+      - name: Export IPA
+        id: export
+        run: |
+          set -euo pipefail
+          METHOD="${{ github.event.inputs.export_method }}"
+          TEAM_ID="${{ github.event.inputs.team_id }}"
+          [[ -n "$TEAM_ID" ]] || TEAM_ID="${{ vars.APPLE_TEAM_ID }}"
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${METHOD}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingCertificate</key>
+            <string>iPhone Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${{ github.event.inputs.bundle_id }}</key>
+              <string>${{ steps.signing.outputs.profile_uuid }}</string>
+            </dict>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>compileBitcode</key>
+            <false/>
+            <key>destination</key>
+            <string>export</string>
+          </dict>
+          </plist>
+          PLIST
+
+          mkdir -p "$RUNNER_TEMP/export"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates
+
+          IPA=$(find "$RUNNER_TEMP/export" -maxdepth 1 -name "*.ipa" | head -1)
+          [[ -n "$IPA" ]] || { echo "::error::no IPA exported"; ls -la "$RUNNER_TEMP/export"; exit 1; }
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "AstroIOS/Info.plist")
+          FINAL="${APP_NAME}-${VERSION}-${METHOD}.ipa"
+          cp "$IPA" "$FINAL"
+          ls -lh "$FINAL"
+          shasum -a 256 "$FINAL" | tee "$FINAL.sha256"
+          echo "ipa=$FINAL" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-signed-ipa
+          path: |
+            ${{ steps.export.outputs.ipa }}
+            ${{ steps.export.outputs.ipa }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.export.outputs.ipa }}
+          fail_on_unmatched_files: true
+
+      - name: Cleanup keychain
+        if: always()
+        run: |
+          KEYCHAIN="${{ steps.signing.outputs.keychain }}"
+          if [[ -n "$KEYCHAIN" && -f "$KEYCHAIN" ]]; then
+            security delete-keychain "$KEYCHAIN" || true
+          fi
