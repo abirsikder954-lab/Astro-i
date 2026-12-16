@@ -3,6 +3,10 @@ name: Build IPA
 # Unsigned IPA build — zero secrets required.
 # Produces Payload/AstroIOS.app packaged as <version>-unsigned.ipa, downloadable from
 # the run's Artifacts section (and attached to a GitHub Release when pushing a v* tag).
+#
+# The project is located automatically, so this works whether the repo root itself
+# contains AstroIOS.xcodeproj or everything sits inside a wrapper folder
+# (a common result of uploading an unzipped archive to GitHub).
 
 on:
   workflow_dispatch:
@@ -33,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PROJECT: AstroIOS.xcodeproj
+  PROJECT_FILE: AstroIOS.xcodeproj
   TARGET: "AstroIOS"
   APP_NAME: "AstroIOS"
   CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
@@ -47,6 +51,53 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Locate Xcode project
+        id: locate
+        run: |
+          set -euo pipefail
+          echo "repo root: $GITHUB_WORKSPACE"
+
+          # Look for the project anywhere in the repo (shallow first), because the
+          # archive is often uploaded inside a wrapper folder.
+          hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "$PROJECT_FILE" -print -prune 2>/dev/null || true)
+          if [[ -z "$hits" ]]; then
+            echo "exact name not found, searching for any .xcodeproj"
+            hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "*.xcodeproj" -print -prune 2>/dev/null || true)
+          fi
+
+          if [[ -z "$hits" ]]; then
+            echo "::error::No .xcodeproj found in the repository — nothing to build."
+            echo "----- repository contents -----"
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -not -path '*/.git/*' | sed "s|$GITHUB_WORKSPACE|.|" | sort | head -200
+            exit 1
+          fi
+
+          # Shallowest match wins (the real project, not a copy in a build dir).
+          best=""
+          best_depth=9999
+          while IFS= read -r p; do
+            [[ -z "$p" ]] && continue
+            d=$(awk -F'/' '{print NF}' <<<"$p")
+            if (( d < best_depth )); then
+              best="$p"
+              best_depth=$d
+            fi
+          done <<< "$hits"
+
+          PROJECT_DIR=$(dirname "$best")
+          echo "SRCROOT=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "PROJECT_PATH=$best" >> "$GITHUB_ENV"
+          echo "project=$best" >> "$GITHUB_OUTPUT"
+          echo "srcroot=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "project:     $best"
+          echo "source root: $PROJECT_DIR"
+
+          if [[ ! -d "$PROJECT_DIR/$APP_NAME" && ! -d "$PROJECT_DIR/$APP_NAME.xcassets" ]]; then
+            echo "::warning::source folder '$APP_NAME' not found next to the project — checking tree"
+            find "$PROJECT_DIR" -maxdepth 2 -type d -not -path '*/.git*' | sed "s|$PROJECT_DIR|.|" | sort | head -40
+          fi
 
       - name: Select Xcode
         run: |
@@ -66,23 +117,24 @@ jobs:
         run: |
           xcodebuild -version
           xcode-select -p
-          xcodebuild -list -project "$PROJECT"
+          xcodebuild -list -project "$PROJECT_PATH"
 
       - name: Verify project inputs
         run: |
           set -euo pipefail
+          cd "$SRCROOT"
           fail=0
           # every resource referenced by the pbxproj must exist on disk
           for f in banner-red.mov banner-blue.mov banner-gold.mov banner-orange.mov banner-green.mov \
                    AstroIOS-Bridging-Header.h Info.plist AstroIOS.entitlements; do
-            if [[ ! -f "AstroIOS/$f" ]]; then
-              echo "::error file=AstroIOS/$f::missing resource referenced by the Xcode project"
+            if [[ ! -f "$APP_NAME/$f" ]]; then
+              echo "::error file=$APP_NAME/$f::missing resource referenced by the Xcode project"
               fail=1
             fi
           done
           for d in Assets.xcassets en.lproj zh-Hans.lproj ko.lproj vi.lproj exploit kexploit views helpers; do
-            if [[ ! -d "AstroIOS/$d" ]]; then
-              echo "::error file=AstroIOS/$d::missing group referenced by the Xcode project"
+            if [[ ! -d "$APP_NAME/$d" ]]; then
+              echo "::error file=$APP_NAME/$d::missing group referenced by the Xcode project"
               fail=1
             fi
           done
@@ -93,17 +145,21 @@ jobs:
         if: ${{ github.event.inputs.version != '' || github.event.inputs.build_number != '' }}
         run: |
           set -euo pipefail
-          PLIST="AstroIOS/Info.plist"
+          cd "$SRCROOT"
+          PLIST="$APP_NAME/Info.plist"
+          PBXPROJ="$PROJECT_PATH/project.pbxproj"
           if [[ -n "${{ github.event.inputs.version }}" ]]; then
             V="${{ github.event.inputs.version }}"
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $V" "$PLIST"
-            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $V;/g" "$PROJECT/project.pbxproj"
-            python3 -c "import json,sys;d=json.load(open('update.json',encoding='utf-8'));d['version']=sys.argv[1];open('update.json','w',encoding='utf-8').write(json.dumps(d,ensure_ascii=False,indent=2)+chr(10))" "$V"
+            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $V;/g" "$PBXPROJ"
+            if [[ -f update.json ]]; then
+              python3 -c "import json,sys;d=json.load(open('update.json',encoding='utf-8'));d['version']=sys.argv[1];open('update.json','w',encoding='utf-8').write(json.dumps(d,ensure_ascii=False,indent=2)+chr(10))" "$V"
+            fi
           fi
           if [[ -n "${{ github.event.inputs.build_number }}" ]]; then
             B="${{ github.event.inputs.build_number }}"
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $B" "$PLIST"
-            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $B;/g" "$PROJECT/project.pbxproj"
+            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $B;/g" "$PBXPROJ"
           fi
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST"
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST"
@@ -111,6 +167,11 @@ jobs:
       - name: Policy tests (non-blocking)
         continue-on-error: true
         run: |
+          cd "$SRCROOT"
+          if [[ ! -f Tests/run_policy_tests.sh ]]; then
+            echo "no policy tests in this tree, skipping"
+            exit 0
+          fi
           if command -v rg >/dev/null 2>&1; then
             bash Tests/run_policy_tests.sh
           else
@@ -120,10 +181,11 @@ jobs:
       - name: Build (unsigned)
         run: |
           set -o pipefail
+          cd "$SRCROOT"
           LOG="$RUNNER_TEMP/xcodebuild.log"
           set +e
           xcodebuild \
-            -project "$PROJECT" \
+            -project "$PROJECT_PATH" \
             -target "$TARGET" \
             -configuration "$CONFIGURATION" \
             -sdk iphoneos \
@@ -160,16 +222,19 @@ jobs:
           echo "app: $APP"
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
           BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
-          IPA="${APP_NAME}-${VERSION}-${BUILD}-unsigned.ipa"
-          rm -rf Payload
-          mkdir -p Payload
-          cp -R "$APP" Payload/
-          zip -qry "$IPA" Payload
-          rm -rf Payload
-          ls -lh "$IPA"
-          shasum -a 256 "$IPA" | tee "$IPA.sha256"
+
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+
+          IPA_PATH="$GITHUB_WORKSPACE/${APP_NAME}-${VERSION}-${BUILD}-unsigned.ipa"
+          ( cd "$RUNNER_TEMP" && zip -qry "$IPA_PATH" Payload )
+          rm -rf "$RUNNER_TEMP/Payload"
+
+          ls -lh "$IPA_PATH"
+          shasum -a 256 "$IPA_PATH" | tee "$IPA_PATH.sha256"
           {
-            echo "ipa=$IPA"
+            echo "ipa=$IPA_PATH"
             echo "version=$VERSION"
             echo "build=$BUILD"
           } >> "$GITHUB_OUTPUT"
@@ -177,9 +242,10 @@ jobs:
       - name: Verify artifact matches source
         continue-on-error: true
         run: |
+          cd "$SRCROOT"
           APP=$(find "$RUNNER_TEMP/DerivedData/Build/Products" -maxdepth 2 -type d -name "$APP_NAME.app" | head -1)
           BIN=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist")
-          SENTINEL=$(grep -rhoE '"[A-Za-z0-9_./=-]{16,}"' AstroIOS --include='*.swift' | head -1 | tr -d '"')
+          SENTINEL=$(grep -rhoE '"[A-Za-z0-9_./=-]{16,}"' "$APP_NAME" --include='*.swift' 2>/dev/null | head -1 | tr -d '"' || true)
           if [[ -z "$SENTINEL" ]]; then
             echo "no sentinel literal found, skipping"
             exit 0
@@ -215,6 +281,7 @@ jobs:
           {
             echo "### IPA built"
             echo ""
+            echo "- project: \`$PROJECT_PATH\`"
             echo "- version: \`${{ steps.package.outputs.version }}\` (build \`${{ steps.package.outputs.build }}\`)"
             echo "- file: \`${{ steps.package.outputs.ipa }}\`"
             echo "- configuration: \`$CONFIGURATION\`"

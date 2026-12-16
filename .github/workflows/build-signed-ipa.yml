@@ -8,6 +8,9 @@ name: Build signed IPA
 #   KEYCHAIN_PASSWORD            any random string (only used for the temp keychain)
 # Optional repository variables:
 #   APPLE_TEAM_ID                your 10-char Team ID (or pass it as an input)
+#
+# The project is located automatically, so this works whether the repo root itself
+# contains AstroIOS.xcodeproj or everything sits inside a wrapper folder.
 
 on:
   workflow_dispatch:
@@ -47,7 +50,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PROJECT: AstroIOS.xcodeproj
+  PROJECT_FILE: AstroIOS.xcodeproj
   TARGET: "AstroIOS"
   APP_NAME: "AstroIOS"
   SCHEME: "AstroIOS"
@@ -62,6 +65,44 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Locate Xcode project
+        id: locate
+        run: |
+          set -euo pipefail
+          echo "repo root: $GITHUB_WORKSPACE"
+
+          hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "$PROJECT_FILE" -print -prune 2>/dev/null || true)
+          if [[ -z "$hits" ]]; then
+            echo "exact name not found, searching for any .xcodeproj"
+            hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "*.xcodeproj" -print -prune 2>/dev/null || true)
+          fi
+
+          if [[ -z "$hits" ]]; then
+            echo "::error::No .xcodeproj found in the repository — nothing to build."
+            echo "----- repository contents -----"
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -not -path '*/.git/*' | sed "s|$GITHUB_WORKSPACE|.|" | sort | head -200
+            exit 1
+          fi
+
+          best=""
+          best_depth=9999
+          while IFS= read -r p; do
+            [[ -z "$p" ]] && continue
+            d=$(awk -F'/' '{print NF}' <<<"$p")
+            if (( d < best_depth )); then
+              best="$p"
+              best_depth=$d
+            fi
+          done <<< "$hits"
+
+          PROJECT_DIR=$(dirname "$best")
+          echo "SRCROOT=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "PROJECT_PATH=$best" >> "$GITHUB_ENV"
+          echo "project=$best" >> "$GITHUB_OUTPUT"
+
+          echo "project:     $best"
+          echo "source root: $PROJECT_DIR"
 
       - name: Select Xcode
         run: |
@@ -134,21 +175,23 @@ jobs:
       - name: Apply version and bundle id override
         run: |
           set -euo pipefail
-          PLIST="AstroIOS/Info.plist"
+          cd "$SRCROOT"
+          PLIST="$APP_NAME/Info.plist"
+          PBXPROJ="$PROJECT_PATH/project.pbxproj"
           BUNDLE_ID="${{ github.event.inputs.bundle_id }}"
           /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$PLIST" || \
             /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $BUNDLE_ID" "$PLIST"
-          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" "$PROJECT/project.pbxproj"
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" "$PBXPROJ"
 
           if [[ -n "${{ github.event.inputs.version }}" ]]; then
             V="${{ github.event.inputs.version }}"
             /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $V" "$PLIST"
-            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $V;/g" "$PROJECT/project.pbxproj"
+            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $V;/g" "$PBXPROJ"
           fi
           if [[ -n "${{ github.event.inputs.build_number }}" ]]; then
             B="${{ github.event.inputs.build_number }}"
             /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $B" "$PLIST"
-            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $B;/g" "$PROJECT/project.pbxproj"
+            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $B;/g" "$PBXPROJ"
           fi
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST"
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST"
@@ -157,12 +200,13 @@ jobs:
       - name: Archive
         run: |
           set -o pipefail
+          cd "$SRCROOT"
           TEAM_ID="${{ github.event.inputs.team_id }}"
           [[ -n "$TEAM_ID" ]] || TEAM_ID="${{ vars.APPLE_TEAM_ID }}"
           LOG="$RUNNER_TEMP/archive.log"
           set +e
           xcodebuild \
-            -project "$PROJECT" \
+            -project "$PROJECT_PATH" \
             -scheme "$SCHEME" \
             -configuration "$CONFIGURATION" \
             -sdk iphoneos \
@@ -188,6 +232,7 @@ jobs:
         id: export
         run: |
           set -euo pipefail
+          cd "$SRCROOT"
           METHOD="${{ github.event.inputs.export_method }}"
           TEAM_ID="${{ github.event.inputs.team_id }}"
           [[ -n "$TEAM_ID" ]] || TEAM_ID="${{ vars.APPLE_TEAM_ID }}"
@@ -229,8 +274,8 @@ jobs:
 
           IPA=$(find "$RUNNER_TEMP/export" -maxdepth 1 -name "*.ipa" | head -1)
           [[ -n "$IPA" ]] || { echo "::error::no IPA exported"; ls -la "$RUNNER_TEMP/export"; exit 1; }
-          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "AstroIOS/Info.plist")
-          FINAL="${APP_NAME}-${VERSION}-${METHOD}.ipa"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_NAME/Info.plist")
+          FINAL="$GITHUB_WORKSPACE/${APP_NAME}-${VERSION}-${METHOD}.ipa"
           cp "$IPA" "$FINAL"
           ls -lh "$FINAL"
           shasum -a 256 "$FINAL" | tee "$FINAL.sha256"
