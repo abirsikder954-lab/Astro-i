@@ -1,17 +1,13 @@
-name: Build signed IPA
+name: Build Signed IPA
 
-# Signed IPA using your own Apple certificate + provisioning profile.
-# Requires these repository secrets:
-#   BUILD_CERTIFICATE_BASE64     base64 of your .p12   (base64 -i cert.p12 | pbcopy)
-#   P12_PASSWORD                 password of that .p12
-#   PROVISIONING_PROFILE_BASE64  base64 of your .mobileprovision
-#   KEYCHAIN_PASSWORD            any random string (only used for the temp keychain)
-# Optional repository variables:
-#   APPLE_TEAM_ID                your 10-char Team ID (or pass it as an input)
-#
-# The project is located automatically, so this works whether the repo root itself
-# contains AstroIOS.xcodeproj or everything sits inside a wrapper folder.
-
+# Signed IPA (installs straight on a device, no re-sign needed).
+# Required repo secrets:
+#   BUILD_CERTIFICATE_BASE64      .p12 distribution certificate, base64 encoded
+#   P12_PASSWORD                  password of that .p12
+#   PROVISIONING_PROFILE_BASE64   .mobileprovision, base64 encoded
+#   KEYCHAIN_PASSWORD             any password, used for the temp keychain
+#   APPLE_TEAM_ID                 your 10-character Apple Developer Team ID
+#   PROFILE_SPECIFIER             e.g. "AstroIOS AppStore" (name inside the profile)
 on:
   workflow_dispatch:
     inputs:
@@ -20,19 +16,6 @@ on:
         type: choice
         options: ["Release", "Debug"]
         default: "Release"
-      export_method:
-        description: "Export method"
-        type: choice
-        options: ["development", "ad-hoc", "app-store", "enterprise"]
-        default: "ad-hoc"
-      bundle_id:
-        description: "Bundle identifier (must match the provisioning profile)"
-        required: true
-        default: "com.astro.ios"
-      team_id:
-        description: "Apple Team ID (empty = use APPLE_TEAM_ID variable)"
-        required: false
-        default: ""
       version:
         description: "Marketing version override (empty = keep project value)"
         required: false
@@ -42,25 +25,27 @@ on:
         required: false
         default: ""
 
+  push:
+    tags: ["v*"]
+
 permissions:
   contents: write
 
 concurrency:
-  group: ipa-signed-${{ github.ref }}
+  group: signed-ipa-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   PROJECT_FILE: AstroIOS.xcodeproj
   TARGET: "AstroIOS"
   APP_NAME: "AstroIOS"
-  SCHEME: "AstroIOS"
   CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
 
 jobs:
-  sign:
-    name: Archive and export signed IPA
+  build:
+    name: Build signed IPA
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -70,238 +55,219 @@ jobs:
         id: locate
         run: |
           set -euo pipefail
-          echo "repo root: $GITHUB_WORKSPACE"
 
           hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "$PROJECT_FILE" -print -prune 2>/dev/null || true)
           if [[ -z "$hits" ]]; then
-            echo "exact name not found, searching for any .xcodeproj"
             hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "*.xcodeproj" -print -prune 2>/dev/null || true)
           fi
 
           if [[ -z "$hits" ]]; then
-            echo "::error::No .xcodeproj found in the repository — nothing to build."
-            echo "----- repository contents -----"
-            find "$GITHUB_WORKSPACE" -maxdepth 4 -not -path '*/.git/*' | sed "s|$GITHUB_WORKSPACE|.|" | sort | head -200
+            echo "::error::No .xcodeproj found in this repository. Repo tree:"
+            find "$GITHUB_WORKSPACE" -maxdepth 3 -not -path "*/.git/*" -print || true
             exit 1
           fi
 
-          best=""
-          best_depth=9999
+          best=""; best_depth=9999
           while IFS= read -r p; do
             [[ -z "$p" ]] && continue
             d=$(awk -F'/' '{print NF}' <<<"$p")
-            if (( d < best_depth )); then
-              best="$p"
-              best_depth=$d
-            fi
+            if (( d < best_depth )); then best="$p"; best_depth=$d; fi
           done <<< "$hits"
 
-          PROJECT_DIR=$(dirname "$best")
-          echo "SRCROOT=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "PROJECT_PATH=$best" >> "$GITHUB_ENV"
-          echo "project=$best" >> "$GITHUB_OUTPUT"
+          SRCROOT=$(dirname "$best")
 
-          echo "project:     $best"
-          echo "source root: $PROJECT_DIR"
+          SCHEME=""
+          shdir="$best/xcshareddata/xcschemes"
+          if [[ -d "$shdir" ]]; then
+            if [[ -f "$shdir/$TARGET.xcscheme" ]]; then
+              SCHEME="$TARGET"
+            else
+              first=$(find "$shdir" -maxdepth 1 -name '*.xcscheme' -print -quit)
+              if [[ -n "$first" ]]; then SCHEME=$(basename "$first" .xcscheme); fi
+            fi
+          fi
+
+          echo "project: $best"
+          echo "root: $SRCROOT"
+          echo "scheme: ${SCHEME:-<none, will build with -target>}"
+
+          {
+            echo "SRCROOT=$SRCROOT"
+            echo "PROJECT_PATH=$best"
+            echo "SCHEME=$SCHEME"
+          } >> "$GITHUB_ENV"
 
       - name: Select Xcode
         run: |
-          # Pin a toolchain that matches the project (LastUpgradeCheck 1600 = Xcode 16).
-          # Falls back to the runner default when that build is not installed.
-          for v in 16.4 16.3 16.2 16.1 16.0; do
-            if [[ -d "/Applications/Xcode_${v}.app" ]]; then
-              sudo xcode-select -s "/Applications/Xcode_${v}.app"
-              echo "using Xcode ${v}"
-              break
-            fi
-          done
+          set -euo pipefail
+          cd "$SRCROOT"
+          # use the newest Xcode on the runner (or an exact one via the XCODE_VERSION env)
+          if [[ -n "${XCODE_VERSION:-}" && -d "/Applications/Xcode_$XCODE_VERSION.app" ]]; then
+            TARGET_XCODE="/Applications/Xcode_$XCODE_VERSION.app"
+          else
+            TARGET_XCODE=$(find /Applications -maxdepth 1 -name "Xcode*.app" -print 2>/dev/null | sort -V | tail -1)
+          fi
+          if [[ -n "$TARGET_XCODE" ]]; then
+            echo "using $TARGET_XCODE"
+            sudo xcode-select -s "$TARGET_XCODE/Contents/Developer" || xcode-select -s "$TARGET_XCODE/Contents/Developer"
+          fi
           xcodebuild -version
-          xcode-select -p
+          xcodebuild -project "$PROJECT_PATH" -list
 
-      - name: Check signing secrets
-        run: |
-          missing=0
-          for s in BUILD_CERTIFICATE_BASE64 P12_PASSWORD PROVISIONING_PROFILE_BASE64; do
-            if [[ -z "${!s:-}" ]]; then
-              echo "::error::missing repository secret: $s"
-              missing=1
-            fi
-          done
-          [[ "$missing" -eq 0 ]] || exit 1
+      - name: Import signing assets
         env:
-          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
-          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
-          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
-
-      - name: Import certificate and profile
-        id: signing
+          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.P12_PASSWORD }}
+          PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+          KEYCHAIN_PASS: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
           set -euo pipefail
-          CERT="$RUNNER_TEMP/build_certificate.p12"
+          CERT="$RUNNER_TEMP/cert.p12"
           PROFILE="$RUNNER_TEMP/profile.mobileprovision"
+          echo "$CERT_B64" | base64 --decode > "$CERT"
+          echo "$PROFILE_B64" | base64 --decode > "$PROFILE"
+
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
-          KEYCHAIN_PASSWORD="${KEYCHAIN_PASSWORD:-$(uuidgen)}"
-
-          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT"
-          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode -o "$PROFILE"
-
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$CERT" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$CERT" -k "$KEYCHAIN" -P "$CERT_PASS" -A -t cert -f pkcs12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp "$PROFILE" ~/Library/MobileDevice/Provisioning\ Profiles/
+
+          echo "installed identities:"
           security find-identity -v -p codesigning "$KEYCHAIN"
 
-          security cms -D -i "$PROFILE" > "$RUNNER_TEMP/profile.plist"
-          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
-          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          cp "$PROFILE" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
-
-          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -m1 '"' | sed -E 's/.*"(.*)"/\1/')
-          echo "identity=$IDENTITY"
-          echo "profile_uuid=$PROFILE_UUID"
-          {
-            echo "identity=$IDENTITY"
-            echo "profile_uuid=$PROFILE_UUID"
-            echo "keychain=$KEYCHAIN"
-          } >> "$GITHUB_OUTPUT"
+      - name: Apply version override
         env:
-          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
-          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
-          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-
-      - name: Apply version and bundle id override
+          IN_VERSION: ${{ github.event.inputs.version }}
+          IN_BUILD: ${{ github.event.inputs.build_number }}
         run: |
           set -euo pipefail
           cd "$SRCROOT"
-          PLIST="$APP_NAME/Info.plist"
-          PBXPROJ="$PROJECT_PATH/project.pbxproj"
-          BUNDLE_ID="${{ github.event.inputs.bundle_id }}"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$PLIST" || \
-            /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $BUNDLE_ID" "$PLIST"
-          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]*;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" "$PBXPROJ"
-
-          if [[ -n "${{ github.event.inputs.version }}" ]]; then
-            V="${{ github.event.inputs.version }}"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $V" "$PLIST"
-            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $V;/g" "$PBXPROJ"
+          PLIST=$(find . -maxdepth 3 -name Info.plist -not -path "*/Pods/*" -not -path "*/.git/*" | head -1)
+          [[ -z "$PLIST" ]] && { echo "::warning::no Info.plist, skipping"; exit 0; }
+          if [[ -n "${IN_VERSION:-}" ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $IN_VERSION" "$PLIST" \
+              || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $IN_VERSION" "$PLIST"
+            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $IN_VERSION;/g" "$PROJECT_PATH/project.pbxproj"
           fi
-          if [[ -n "${{ github.event.inputs.build_number }}" ]]; then
-            B="${{ github.event.inputs.build_number }}"
-            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $B" "$PLIST"
-            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $B;/g" "$PBXPROJ"
+          if [[ -n "${IN_BUILD:-}" ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $IN_BUILD" "$PLIST" \
+              || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $IN_BUILD" "$PLIST"
+            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $IN_BUILD;/g" "$PROJECT_PATH/project.pbxproj"
           fi
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST"
 
-      - name: Archive
+      - name: Build (signed)
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PROFILE_SPEC: ${{ secrets.PROFILE_SPECIFIER }}
         run: |
-          set -o pipefail
+          set -uo pipefail
           cd "$SRCROOT"
-          TEAM_ID="${{ github.event.inputs.team_id }}"
-          [[ -n "$TEAM_ID" ]] || TEAM_ID="${{ vars.APPLE_TEAM_ID }}"
-          LOG="$RUNNER_TEMP/archive.log"
-          set +e
-          xcodebuild \
-            -project "$PROJECT_PATH" \
-            -scheme "$SCHEME" \
-            -configuration "$CONFIGURATION" \
-            -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
-            -allowProvisioningUpdates \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="${{ steps.signing.outputs.identity }}" \
-            PROVISIONING_PROFILE_SPECIFIER="${{ steps.signing.outputs.profile_uuid }}" \
-            archive > "$LOG" 2>&1
-          status=$?
-          set -e
+          LOG="$RUNNER_TEMP/xcodebuild.log"
+          : > "$LOG"
+
+          SIGN=(-project "$PROJECT_PATH" -configuration "$CONFIGURATION" -sdk iphoneos
+                CODE_SIGN_STYLE=Manual
+                DEVELOPMENT_TEAM="$TEAM_ID"
+                PROVISIONING_PROFILE_SPECIFIER="$PROFILE_SPEC"
+                CODE_SIGN_IDENTITY="Apple Distribution"
+                ONLY_ACTIVE_ARCH=NO ARCHS=arm64)
+
+          # same rule as the unsigned job: -derivedDataPath needs -scheme,
+          # so -target goes with SYMROOT instead.
+          status=1
+          PRODUCTS=""
+
+          if [[ -n "${SCHEME:-}" ]]; then
+            echo ">>> attempt 1: -scheme $SCHEME -derivedDataPath"
+            xcodebuild "${SIGN[@]}" -scheme "$SCHEME" -destination "generic/platform=iOS" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData" build >> "$LOG" 2>&1
+            status=$?
+            [[ $status -eq 0 ]] && PRODUCTS="$RUNNER_TEMP/DerivedData/Build/Products"
+          fi
+
           if [[ $status -ne 0 ]]; then
-            echo "::error::archive failed (exit $status)"
-            grep -nE "error:" "$LOG" | head -60 || true
+            echo ">>> fallback: -target $TARGET SYMROOT"
+            xcodebuild "${SIGN[@]}" -target "$TARGET" \
+              SYMROOT="$RUNNER_TEMP/build" OBJROOT="$RUNNER_TEMP/obj" \
+              build >> "$LOG" 2>&1
+            status=$?
+            [[ $status -eq 0 ]] && PRODUCTS="$RUNNER_TEMP/build"
+          fi
+
+          if [[ $status -ne 0 ]]; then
+            echo "::error::xcodebuild failed (exit $status)"
+            grep -nE "error:|BUILD FAILED|The following build commands failed" "$LOG" | head -60 || true
+            echo "----- last 120 lines -----"
             tail -120 "$LOG"
             exit $status
           fi
-          tail -15 "$LOG"
 
-      - name: Export IPA
-        id: export
+          echo "PRODUCTS=$PRODUCTS" >> "$GITHUB_ENV"
+
+      - name: Package signed IPA
+        id: package
         run: |
           set -euo pipefail
-          cd "$SRCROOT"
-          METHOD="${{ github.event.inputs.export_method }}"
-          TEAM_ID="${{ github.event.inputs.team_id }}"
-          [[ -n "$TEAM_ID" ]] || TEAM_ID="${{ vars.APPLE_TEAM_ID }}"
+          APP=$(find "${PRODUCTS:-$RUNNER_TEMP}" -maxdepth 3 -type d -name "$APP_NAME.app" | head -1 || true)
+          if [[ -z "$APP" ]]; then
+            APP=$(find "$RUNNER_TEMP" -maxdepth 5 -type d -name "$APP_NAME.app" | head -1 || true)
+          fi
+          [[ -z "$APP" ]] && { echo "::error::built .app not found"; exit 1; }
+          echo "app: $APP"
 
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key>
-            <string>${METHOD}</string>
-            <key>signingStyle</key>
-            <string>manual</string>
-            <key>teamID</key>
-            <string>${TEAM_ID}</string>
-            <key>signingCertificate</key>
-            <string>iPhone Distribution</string>
-            <key>provisioningProfiles</key>
-            <dict>
-              <key>${{ github.event.inputs.bundle_id }}</key>
-              <string>${{ steps.signing.outputs.profile_uuid }}</string>
-            </dict>
-            <key>stripSwiftSymbols</key>
-            <true/>
-            <key>compileBitcode</key>
-            <false/>
-            <key>destination</key>
-            <string>export</string>
-          </dict>
-          </plist>
-          PLIST
+          if [[ ! -f "$APP/embedded.mobileprovision" ]]; then
+            cp "$RUNNER_TEMP/profile.mobileprovision" "$APP/embedded.mobileprovision"
+          fi
 
-          mkdir -p "$RUNNER_TEMP/export"
-          xcodebuild -exportArchive \
-            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -exportPath "$RUNNER_TEMP/export" \
-            -allowProvisioningUpdates
+          codesign -dv --verbose=4 "$APP" || true
 
-          IPA=$(find "$RUNNER_TEMP/export" -maxdepth 1 -name "*.ipa" | head -1)
-          [[ -n "$IPA" ]] || { echo "::error::no IPA exported"; ls -la "$RUNNER_TEMP/export"; exit 1; }
-          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_NAME/Info.plist")
-          FINAL="$GITHUB_WORKSPACE/${APP_NAME}-${VERSION}-${METHOD}.ipa"
-          cp "$IPA" "$FINAL"
-          ls -lh "$FINAL"
-          shasum -a 256 "$FINAL" | tee "$FINAL.sha256"
-          echo "ipa=$FINAL" >> "$GITHUB_OUTPUT"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          IPA_NAME="${APP_NAME}-${VERSION}-${BUILD}-signed.ipa"
+          IPA="$GITHUB_WORKSPACE/$IPA_NAME"
+
+          rm -rf Payload; mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "$IPA" Payload
+          rm -rf Payload
+
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA" | tee "$IPA.sha256"
+
+          {
+            echo "ipa=$IPA"
+            echo "ipa_name=$IPA_NAME"
+            echo "version=$VERSION"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Clean up keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
 
       - name: Upload signed IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.APP_NAME }}-signed-ipa
+          name: ${{ env.APP_NAME }}-${{ steps.package.outputs.version }}-signed-ipa
           path: |
-            ${{ steps.export.outputs.ipa }}
-            ${{ steps.export.outputs.ipa }}.sha256
+            ${{ steps.package.outputs.ipa }}
+            ${{ steps.package.outputs.ipa }}.sha256
           if-no-files-found: error
           retention-days: 30
 
-      - name: Attach to release
+      - name: Attach signed IPA to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ steps.export.outputs.ipa }}
+          files: |
+            ${{ steps.package.outputs.ipa }}
+            ${{ steps.package.outputs.ipa }}.sha256
           fail_on_unmatched_files: true
-
-      - name: Cleanup keychain
-        if: always()
-        run: |
-          KEYCHAIN="${{ steps.signing.outputs.keychain }}"
-          if [[ -n "$KEYCHAIN" && -f "$KEYCHAIN" ]]; then
-            security delete-keychain "$KEYCHAIN" || true
-          fi
+          generate_release_notes: true
