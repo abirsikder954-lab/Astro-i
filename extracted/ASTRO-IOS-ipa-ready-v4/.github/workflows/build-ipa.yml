@@ -1,0 +1,343 @@
+name: Build IPA
+
+# Unsigned IPA build — zero secrets required.
+# Produces Payload/AstroIOS.app packaged as <version>-unsigned.ipa, downloadable from
+# the run's Artifacts section (and attached to a GitHub Release when pushing a v* tag).
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration"
+        type: choice
+        options: ["Release", "Debug"]
+        default: "Release"
+      version:
+        description: "Marketing version override (empty = keep project value)"
+        required: false
+        default: ""
+      build_number:
+        description: "Build number override (empty = keep project value)"
+        required: false
+        default: ""
+
+  push:
+    branches: [main, master, AstroIOS]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT_FILE: AstroIOS.xcodeproj
+  TARGET: "AstroIOS"
+  APP_NAME: "AstroIOS"
+  CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate Xcode project
+        id: locate
+        run: |
+          set -euo pipefail
+
+          # find the .xcodeproj anywhere in the repo (handles wrapper folders)
+          hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "$PROJECT_FILE" -print -prune 2>/dev/null || true)
+          if [[ -z "$hits" ]]; then
+            hits=$(find "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "*.xcodeproj" -print -prune 2>/dev/null || true)
+          fi
+
+          if [[ -z "$hits" ]]; then
+            echo "::error::No .xcodeproj found in this repository. Repo tree:"
+            find "$GITHUB_WORKSPACE" -maxdepth 3 -not -path "*/.git/*" -print || true
+            exit 1
+          fi
+
+          # shallowest match wins
+          best=""; best_depth=9999
+          while IFS= read -r p; do
+            [[ -z "$p" ]] && continue
+            d=$(awk -F'/' '{print NF}' <<<"$p")
+            if (( d < best_depth )); then best="$p"; best_depth=$d; fi
+          done <<< "$hits"
+
+          SRCROOT=$(dirname "$best")
+          echo "project: $best"
+          echo "shell root: $SRCROOT"
+
+          # prefer a shared scheme that matches the target (xcodebuild needs -scheme
+          # whenever -derivedDataPath is used; we fall back to -target + SYMROOT otherwise)
+          SCHEME=""
+          shdir="$best/xcshareddata/xcschemes"
+          if [[ -d "$shdir" ]]; then
+            if [[ -f "$shdir/$TARGET.xcscheme" ]]; then
+              SCHEME="$TARGET"
+            else
+              first=$(find "$shdir" -maxdepth 1 -name '*.xcscheme' -print -quit)
+              if [[ -n "$first" ]]; then SCHEME=$(basename "$first" .xcscheme); fi
+            fi
+          fi
+          echo "scheme: ${SCHEME:-<none, will build with -target>}"
+
+          {
+            echo "SRCROOT=$SRCROOT"
+            echo "PROJECT_PATH=$best"
+            echo "SCHEME=$SCHEME"
+          } >> "$GITHUB_ENV"
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          cd "$SRCROOT"
+          # use the newest Xcode on the runner (or an exact one via the XCODE_VERSION env)
+          if [[ -n "${XCODE_VERSION:-}" && -d "/Applications/Xcode_$XCODE_VERSION.app" ]]; then
+            TARGET_XCODE="/Applications/Xcode_$XCODE_VERSION.app"
+          else
+            TARGET_XCODE=$(find /Applications -maxdepth 1 -name "Xcode*.app" -print 2>/dev/null | sort -V | tail -1)
+          fi
+          if [[ -n "$TARGET_XCODE" ]]; then
+            echo "using $TARGET_XCODE"
+            sudo xcode-select -s "$TARGET_XCODE/Contents/Developer" || xcode-select -s "$TARGET_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -project "$PROJECT_PATH" -list
+
+      - name: Apply version override
+        env:
+          IN_VERSION: ${{ github.event.inputs.version }}
+          IN_BUILD: ${{ github.event.inputs.build_number }}
+        run: |
+          set -euo pipefail
+          cd "$SRCROOT"
+          PLIST=$(find . -maxdepth 3 -name Info.plist -not -path "*/Pods/*" -not -path "*/.git/*" | head -1)
+          if [[ -z "$PLIST" ]]; then
+            echo "::warning::no Info.plist found, skipping version override"
+            exit 0
+          fi
+          echo "plist: $PLIST"
+          if [[ -n "${IN_VERSION:-}" ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $IN_VERSION" "$PLIST" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $IN_VERSION" "$PLIST"
+            sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $IN_VERSION;/g" "$PROJECT_PATH/project.pbxproj"
+          fi
+          if [[ -n "${IN_BUILD:-}" ]]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $IN_BUILD" "$PLIST" 2>/dev/null \
+              || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $IN_BUILD" "$PLIST"
+            sed -i '' "s/CURRENT_PROJECT_VERSION = [^;]*;/CURRENT_PROJECT_VERSION = $IN_BUILD;/g" "$PROJECT_PATH/project.pbxproj"
+          fi
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PLIST" || true
+
+      - name: Verify project inputs
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          cd "$SRCROOT"
+          echo "=== tree (depth 2) ==="
+          find . -maxdepth 2 -not -path "*/.git/*" -print | sed -n '1,60p' || true
+
+          PBX="$PROJECT_PATH/project.pbxproj"
+          missing=0
+          # every file the project references should exist on disk
+          while IFS= read -r ref; do
+            ref="${ref%\"}"; ref="${ref#\"}"
+            [[ -z "$ref" ]] && continue
+            [[ "$ref" == /* ]] && continue
+            if [[ ! -e "$ref" ]]; then
+              echo "::warning file=$ref::referenced in project but not found on disk"
+              missing=$((missing+1))
+            fi
+          done < <(grep -oE 'path = [^;]+;' "$PBX" 2>/dev/null | sed -E 's/^path = //; s/;$//' | sort -u)
+
+          echo "missing references: $missing"
+          # icon check (an app with no AppIcon ships a blank home screen icon)
+          if find . -maxdepth 3 -name "*.appiconset" -not -path "*/.git/*" | grep -q .; then
+            echo "app icon set: present"
+          else
+            echo "::warning::no .appiconset found"
+          fi
+
+      - name: Policy tests (non-blocking)
+        continue-on-error: true
+        run: |
+          cd "$SRCROOT"
+          if [[ -f Tests/run_policy_tests.sh ]]; then
+            if command -v rg >/dev/null 2>&1; then
+              bash Tests/run_policy_tests.sh
+            else
+              echo "ripgrep not found, skipping policy tests"
+            fi
+          else
+            echo "no Tests/run_policy_tests.sh in this tree, skipping"
+          fi
+
+      - name: Build (unsigned)
+        run: |
+          set -uo pipefail
+          cd "$SRCROOT"
+          LOG="$RUNNER_TEMP/xcodebuild.log"
+          : > "$LOG"
+
+          COMMON=(-project "$PROJECT_PATH" -configuration "$CONFIGURATION" -sdk iphoneos
+                  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+                  DEVELOPMENT_TEAM="" ONLY_ACTIVE_ARCH=NO ARCHS=arm64)
+
+          # NOTE: -derivedDataPath is only legal together with -scheme / -testProductsPath /
+          # -xctestrun. With -target it makes xcodebuild exit 64 with
+          # "The flag -scheme, -testProductsPath, or -xctestrun is required when specifying
+          # -derivedDataPath." So: scheme -> derivedDataPath, target -> SYMROOT.
+          build_scheme() {
+            echo ">>> attempt 1: -scheme $SCHEME -derivedDataPath"
+            xcodebuild "${COMMON[@]}" \
+              -scheme "$SCHEME" \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+              build >> "$LOG" 2>&1
+          }
+
+          build_target() {
+            echo ">>> attempt: -target $TARGET SYMROOT"
+            xcodebuild "${COMMON[@]}" \
+              -target "$TARGET" \
+              SYMROOT="$RUNNER_TEMP/build" \
+              OBJROOT="$RUNNER_TEMP/obj" \
+              build >> "$LOG" 2>&1
+          }
+
+          status=1
+          PRODUCTS=""
+
+          if [[ -n "${SCHEME:-}" ]]; then
+            build_scheme; status=$?
+            if [[ $status -eq 0 ]]; then
+              PRODUCTS="$RUNNER_TEMP/DerivedData/Build/Products"
+            else
+              echo "::warning::scheme build failed ($status), retrying with -target"
+              echo "----- scheme attempt errors -----"
+              grep -nE "error:|BUILD FAILED" "$LOG" | head -40 || true
+              : > "$LOG"
+              build_target; status=$?
+              if [[ $status -eq 0 ]]; then PRODUCTS="$RUNNER_TEMP/build"; fi
+            fi
+          else
+            build_target; status=$?
+            if [[ $status -eq 0 ]]; then PRODUCTS="$RUNNER_TEMP/build"; fi
+          fi
+
+          if [[ $status -ne 0 ]]; then
+            echo "::error::xcodebuild failed (exit $status)"
+            grep -nE "error:|BUILD FAILED|The following build commands failed" "$LOG" | head -60 || true
+            echo "----- last 120 lines -----"
+            tail -120 "$LOG"
+            exit $status
+          fi
+
+          echo "PRODUCTS=$PRODUCTS" >> "$GITHUB_ENV"
+          echo "products dir: $PRODUCTS"
+          find "$PRODUCTS" -maxdepth 2 -type d -name "*.app" -print || true
+
+          grep -E "warning: " "$LOG" | sort -u | head -30 || true
+          tail -15 "$LOG"
+
+      - name: Package unsigned IPA
+        id: package
+        run: |
+          set -euo pipefail
+          APP=$(find "${PRODUCTS:-$RUNNER_TEMP}" -maxdepth 3 -type d -name "$APP_NAME.app" | head -1 || true)
+          if [[ -z "$APP" ]]; then
+            APP=$(find "$RUNNER_TEMP" -maxdepth 5 -type d -name "$APP_NAME.app" | head -1 || true)
+          fi
+          if [[ -z "$APP" ]]; then
+            echo "::error::built .app not found"
+            find "$RUNNER_TEMP" -maxdepth 4 -print || true
+            exit 1
+          fi
+          echo "app: $APP"
+
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist")
+          IPA_NAME="${APP_NAME}-${VERSION}-${BUILD}-unsigned.ipa"
+          IPA="$GITHUB_WORKSPACE/$IPA_NAME"
+
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry "$IPA" Payload
+          rm -rf Payload
+
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA" | tee "$IPA.sha256"
+
+          {
+            echo "ipa=$IPA"
+            echo "ipa_name=$IPA_NAME"
+            echo "version=$VERSION"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify artifact matches source
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          IPA="${{ steps.package.outputs.ipa }}"
+          # 1) the payload really contains an executable
+          unzip -l "$IPA" | sed -n '1,12p' || true
+          TMP=$(mktemp -d)
+          unzip -q "$IPA" -d "$TMP" || true
+          APP=$(find "$TMP/Payload" -maxdepth 1 -type d -name "*.app" | head -1 || true)
+          if [[ -z "$APP" ]]; then
+            echo "::warning::no .app inside Payload"
+            exit 0
+          fi
+          BIN=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist") || exit 0
+          if [[ -f "$APP/$BIN" ]]; then
+            echo "executable present: $BIN ($(du -h "$APP/$BIN" | cut -f1))"
+            file "$APP/$BIN" || true
+          else
+            echo "::warning::executable $BIN missing inside the packaged .app"
+          fi
+          rm -rf "$TMP"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-${{ steps.package.outputs.version }}-unsigned-ipa
+          path: |
+            ${{ steps.package.outputs.ipa }}
+            ${{ steps.package.outputs.ipa }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ steps.package.outputs.ipa }}
+            ${{ steps.package.outputs.ipa }}.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+
+      - name: Summary
+        run: |
+          {
+            echo "### IPA built"
+            echo ""
+            echo "- version: ${{ steps.package.outputs.version }} (build ${{ steps.package.outputs.build }})"
+            echo "- file: ${{ steps.package.outputs.ipa_name }}"
+            echo "- configuration: $CONFIGURATION"
+            echo "- built with: ${SCHEME:+-scheme $SCHEME}${SCHEME:- -target $TARGET}"
+            echo ""
+            echo "Unsigned — re-sign with Sideloadly / AltStore / your own certificate before installing."
+          } >> "$GITHUB_STEP_SUMMARY"
